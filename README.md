@@ -2,17 +2,25 @@
 
 [中文](README-CN.md) | English
 
-Run Tencent's WorkBuddy AI office assistant (Windows build) natively on Linux.
+Run Tencent's WorkBuddy AI office assistant natively on Linux from the **Windows** installer — no Wine. Both editions are supported:
+
+| Edition | Site | Accounts | Current version | Update API | Installer CDN |
+|---|---|---|---|---|---|
+| Domestic | workbuddy.cn | WeChat / phone | 5.13.1 | `copilot.tencent.com/v2/update` | `download.codebuddy.cn` |
+| International | workbuddy.ai | Google / GitHub / X | 5.12.5 | `www.codebuddy.ai/v2/update` | `download.codebuddy.ai` |
+
+They are **separate builds**: version numbers, accounts and backend endpoints differ, and logging into one does not log into the other. Neither edition ships an official Linux package (the download page marks Linux as domestic/app-store-only), so both are ported the same way.
 
 ## How It Works
 
-WorkBuddy is built on Electron. This project extracts `app.asar` and the resource files from the Windows installer, pairs them with the Linux Electron runtime, and ends up with a native Linux app — no Wine required.
+WorkBuddy is an Electron app. The script extracts `app.asar` and resources from the Windows NSIS installer, pairs them with the Linux Electron runtime, and produces a native Linux app.
 
 Key techniques:
 
-- Extract the Electron app structure from the NSIS installer (`.exe`) using 7z
-- Replace the Windows native module (`better-sqlite3`) with a Linux build
-- Patch the load path for `.node` native modules inside the asar virtual filesystem
+- Extract the Electron app structure with 7z (NSIS + embedded `app-64.7z`)
+- Detect the installer layout and version automatically: from 5.6 onwards resources live in `versions/<version>/`, older builds use root `resources/`
+- Delete Windows-only `.node` native modules; the asar already ships Linux variants for the ones that matter
+- For ≤5.5.x, rebuild `better-sqlite3` and patch its asar load path; from 5.6 onwards SQLite is built into Electron, so those steps are skipped
 
 ## Prerequisites
 
@@ -20,101 +28,106 @@ Key techniques:
 # Debian/Ubuntu
 sudo apt install p7zip-full rsync dpkg
 
-# Node.js (v18+)
-# nvm is recommended: https://github.com/nvm-sh/nvm
+# Node.js (v18+); nvm recommended: https://github.com/nvm-sh/nvm
 nvm install 22
 ```
 
 ## Usage
 
-### 1. Download the Windows installer
+### 1. Find the latest Windows installer
 
-Download the Windows installer (`.exe`) from the [WorkBuddy website](https://workbuddy.ai/invite?code=RSXQGMGW).
+Query the edition's update API (do **not** rely on the website's history page, which lags behind):
+
+```bash
+# Domestic
+curl -s 'https://copilot.tencent.com/v2/update?platform=workbuddy-win32-x64-user&version=5.13.1'
+# International — note the different host
+curl -s 'https://www.codebuddy.ai/v2/update?platform=workbuddy-win32-x64-user&version=5.12.5'
+```
+
+Both return `version`, `url` and `sha256hash`; download the `url` and verify with `sha256sum`.
 
 ### 2. Run the porting script
 
 ```bash
 chmod +x port-workbuddy-to-linux.sh
 
-# Basic usage
-./port-workbuddy-to-linux.sh ~/Downloads/WorkBuddy-win32-x64-user-5.5.2.exe
+# Domestic (defaults: ~/workbuddy-linux, ~/.config/WorkBuddy, workbuddy-ai)
+./port-workbuddy-to-linux.sh \
+  ~/Downloads/WorkBuddy-win32-x64-user-5.13.1.46203104-61cd03a9.exe
 
-# Custom install directory
-./port-workbuddy-to-linux.sh ~/Downloads/WorkBuddy-win32-x64-user-5.5.2.exe /opt/workbuddy
+# International — pass its own install dir, data dir and package name
+./port-workbuddy-to-linux.sh \
+  ~/Downloads/WorkBuddy-win32-x64-user-5.12.5.46571376-fa32a818.exe \
+  ~/workbuddy-intl-linux WorkBuddy-Intl workbuddy-intl
 ```
 
-The script performs the following 12 steps automatically:
+Arguments: `<installer.exe> [install dir] [data dir name under ~/.config] [deb package name]`.
+Keeping the data dirs separate is what lets both editions coexist without mixing logins.
 
-1. Extract the app files from the exe (7z unpacks the NSIS archive and the embedded 7z)
+The script performs up to 12 steps:
+
+1. Extract app files from the exe (7z: NSIS + embedded archive)
 2. Create the target directory
-3. Copy the resource files (excluding Windows binaries)
-4. Download the Linux build of Electron
+3. Copy resources (excluding Windows binaries), flattening `versions/<version>/` when present
+4. Download the Linux Electron build
 5. Unpack Electron
-6. Delete the Windows native modules (`.node`)
+6. Delete Windows PE `.node` modules
 7. Download the Node.js / Python runtimes
-8. Rebuild the `better-sqlite3` native module (against the Electron ABI)
-9. Unpack `app.asar`
-10. Patch the asar load path in `better-sqlite3`
-11. Repack `app.asar`
+8. Rebuild `better-sqlite3` (only ≤5.5.x)
+9. Unpack `app.asar` (only ≤5.5.x)
+10. Patch the `better-sqlite3` asar load path (only ≤5.5.x)
+11. Repack `app.asar` (only ≤5.5.x)
 12. Generate the deb package
 
-### 3. Install
+### 3. Install and launch
+
+Domestic:
 
 ```bash
-# Install the deb (recommended)
-sudo dpkg -i ~/workbuddy-linux/workbuddy-ai_5.5.2_amd64.deb
-
-# Launch
+sudo dpkg -i ~/workbuddy-linux/workbuddy-ai_5.13.1_amd64.deb
 workbuddy-ai
-
-# Uninstall
-sudo apt remove workbuddy-ai
+# or without a deb: ~/workbuddy-linux/run-workbuddy.sh
 ```
 
-Or skip the deb and run it directly:
+International:
 
 ```bash
-~/workbuddy-linux/run-workbuddy.sh
+sudo dpkg -i ~/workbuddy-intl-linux/workbuddy-intl_5.12.5_amd64.deb
+workbuddy-intl
+# or without a deb: ~/workbuddy-intl-linux/run-workbuddy.sh
 ```
 
-## Output
+| Edition | Install dir | Data dir | Command | deb |
+|---|---|---|---|---|
+| Domestic | `~/workbuddy-linux` | `~/.config/WorkBuddy` | `workbuddy-ai` | `workbuddy-ai_5.13.1_amd64.deb` |
+| International | `~/workbuddy-intl-linux` | `~/.config/WorkBuddy-Intl` | `workbuddy-intl` | `workbuddy-intl_5.12.5_amd64.deb` |
 
-| File | Description |
-|------|-------------|
-| `~/workbuddy-linux/workbuddy-ai_5.5.2_amd64.deb` | deb package |
-| `~/workbuddy-linux/run-workbuddy.sh` | Launcher script |
-
-After installation:
-
-- Command: `workbuddy-ai`
-- Desktop entry: search for "WorkBuddy AI" in the application menu
-- Data directory: `~/.config/WorkBuddy`
-- URL schemes: `wb-cover://`, `wb-extension://`, `workbuddy-ai://`
+URL schemes: `wb-cover://`, `wb-extension://`, `workbuddy-ai://`.
 
 ## Known Issues
 
-- You may need to log in again on first launch
-- If `better-sqlite3` errors out, rebuild it manually:
+- First launch may require signing in again
+- For ≤5.5.x, if `better-sqlite3` errors, rebuild it manually:
   ```bash
   cd ~/workbuddy-linux/resources/app.asar.unpacked/node_modules/better-sqlite3
   npx @electron/rebuild --version 37.10.3 --module-dir .
   ```
+  Newer builds do not contain this module.
 
 ## Technical Details
 
 ### Loading native modules from asar
 
-Electron's asar virtual filesystem cannot load `.node` native modules directly (`process.dlopen` requires a real file path). `asar pack --unpack "*.node"` only excludes the files — it does not create redirect entries in the header.
-
-The fix: modify `better-sqlite3/lib/database.js` to detect whether `__dirname` is inside an asar archive, and if so, build the `.asar.unpacked` path manually to load the native module.
+Electron's asar virtual filesystem cannot load `.node` modules directly (`process.dlopen` needs a real path). For ≤5.5.x the fix was to patch `better-sqlite3/lib/database.js` to detect an asar `__dirname` and build the `.asar.unpacked` path manually. Newer builds ship platform-specific modules (e.g. `@ban-dal/os-bridge-linux-x64-gnu`, Linux `node-pty`) and select them at runtime, so removing Windows binaries is enough.
 
 ### Versions
 
-| Component | Version |
-|-----------|---------|
-| WorkBuddy | 5.5.2 |
-| Electron | 37.10.3 |
-| Node.js runtime | 22.22.2 |
+| Component | Domestic | International |
+|---|---|---|
+| WorkBuddy | 5.13.1 | 5.12.5 |
+| Electron | 37.10.3 | 37.10.3 |
+| Node.js runtime | 22.22.2 | 22.22.2 |
 
 ## Further Reading
 
@@ -127,11 +140,7 @@ Two companion articles (in Chinese, by Y叔):
 
 ## Invite Link
 
-WorkBuddy currently offers free, time-limited access to several models, including DeepSeek 4.1, Hunyuan 3, and Hunyuan 4 Preview. Sign up here:
-
-<https://workbuddy.ai/invite?code=RSXQGMGW>
-
-Signing up through this link gives the inviter 100 credits and the new user 350 credits (credits can be exchanged for tokens).
+<https://workbuddy.ai/invite?code=RSXQGMGW> — the inviter gets 100 credits and the new user 350 credits.
 
 ## License
 

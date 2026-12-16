@@ -8,20 +8,28 @@ echo ""
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WORKBUDDY_EXE="${1:-}"
 WORKBUDDY_LINUX="${2:-$HOME/workbuddy-linux}"
-ELECTRON_VERSION="37.10.3"
-APP_VERSION="5.5.2"
+DATA_DIR_NAME="${3:-WorkBuddy}"
+PKG_NAME="${4:-workbuddy-ai}"
+ELECTRON_VERSION="${ELECTRON_VERSION:-37.10.3}"
+APP_VERSION="${APP_VERSION:-}"
 
 # 显示用法
 if [ -z "$WORKBUDDY_EXE" ]; then
-    echo "用法: $0 <WorkBuddy安装包.exe> [安装目录]"
+    echo "用法: $0 <WorkBuddy安装包.exe> [安装目录] [数据目录名] [deb包名]"
     echo ""
     echo "参数:"
     echo "  WorkBuddy安装包.exe    Windows 版 WorkBuddy 安装包（必需）"
     echo "  安装目录               Linux 版安装路径（默认: ~/workbuddy-linux）"
+    echo "  数据目录名             ~/.config/ 下的目录名（默认: WorkBuddy）"
+    echo "  deb包名                生成的 deb 包名（默认: workbuddy-ai）"
     echo ""
-    echo "示例:"
-    echo "  $0 ~/Downloads/WorkBuddy-win32-x64-user-5.5.2.exe"
-    echo "  $0 ~/Downloads/WorkBuddy-win32-x64-user-5.5.2.exe /opt/workbuddy"
+    echo "示例（国内版）:"
+    echo "  $0 ~/Downloads/WorkBuddy-win32-x64-user-5.13.1.46203104-61cd03a9.exe \\"
+    echo "     ~/workbuddy-linux WorkBuddy workbuddy-ai"
+    echo ""
+    echo "示例（国际版，独立目录/数据/包名，可与国内版共存）:"
+    echo "  $0 ~/Downloads/WorkBuddy-win32-x64-user-5.12.5.46571376-fa32a818.exe \\"
+    echo "     ~/workbuddy-intl-linux WorkBuddy-Intl workbuddy-intl"
     echo ""
     echo "前置要求:"
     echo "  - 7z (p7zip-full)"
@@ -29,13 +37,16 @@ if [ -z "$WORKBUDDY_EXE" ]; then
     echo "  - Node.js (用于 npx)"
     echo "  - dpkg-deb (用于打包 deb)"
     echo ""
-    echo "安装包下载:"
-    echo "  从 https://www.workbuddy.ai/ 下载 Windows 版安装包"
+    echo "安装包下载（查应用自带更新 API，别只看官网历史版本页）:"
+    echo "  国内版: https://copilot.tencent.com/v2/update?platform=workbuddy-win32-x64-user&version=<当前版本>"
+    echo "  国际版: https://www.codebuddy.ai/v2/update?platform=workbuddy-win32-x64-user&version=<当前版本>"
     exit 1
 fi
 
 echo "安装包: $WORKBUDDY_EXE"
 echo "目标目录: $WORKBUDDY_LINUX"
+echo "数据目录: ~/.config/$DATA_DIR_NAME"
+echo "deb 包名: $PKG_NAME"
 echo "Electron 版本: $ELECTRON_VERSION"
 echo ""
 
@@ -68,18 +79,38 @@ if [ -f "\$PLUGINSDIR/app-64.7z" ]; then
     7z x -y "\$PLUGINSDIR/app-64.7z" > /dev/null 2>&1
 fi
 
+# 识别安装包布局并自动检测版本
+# 5.6+ 采用 versions/<版本号>/ 布局；旧版资源直接在 resources/
+RESOURCES_SRC="$EXTRACT_DIR/resources"
+ASSETS_SRC="$EXTRACT_DIR/Assets"
+if [ -d "$EXTRACT_DIR/versions" ]; then
+    VERSION_DIR=$(find "$EXTRACT_DIR/versions" -mindepth 1 -maxdepth 1 -type d | head -1)
+    APP_VERSION=$(basename "$VERSION_DIR")
+    RESOURCES_SRC="$VERSION_DIR/resources"
+    if [ -f "$VERSION_DIR/version" ]; then
+        ELECTRON_VERSION=$(tr -d '\r\n' < "$VERSION_DIR/version" | sed 's/-.*$//')
+    fi
+else
+    if [ -f "$EXTRACT_DIR/resources/install-manifest.json" ]; then
+        APP_VERSION=$(node -e "console.log(require('$EXTRACT_DIR/resources/install-manifest.json').appVersion||'')" 2>/dev/null || true)
+    fi
+    if [ -z "$APP_VERSION" ]; then
+        APP_VERSION=$(basename "$WORKBUDDY_EXE" | sed -nE 's/.*-([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
+    fi
+fi
+echo "检测到版本: ${APP_VERSION:-unknown}，Electron: ${ELECTRON_VERSION}"
+
 # 创建目标目录
 echo "[2/12] 创建目标目录..."
 mkdir -p "$WORKBUDDY_LINUX/resources"
 
 # 复制资源文件
 echo "[3/12] 复制资源文件（排除 Windows 可执行文件）..."
-cd "$EXTRACT_DIR"
 rsync -a --exclude='*.exe' --exclude='*.cmd' --exclude='*.dll' --exclude='*.pak' \
-    resources/ "$WORKBUDDY_LINUX/resources/"
+    "$RESOURCES_SRC/" "$WORKBUDDY_LINUX/resources/"
 # 复制图标资源
-if [ -d Assets ]; then
-    cp -a Assets "$WORKBUDDY_LINUX/"
+if [ -d "$ASSETS_SRC" ]; then
+    cp -a "$ASSETS_SRC" "$WORKBUDDY_LINUX/"
 fi
 
 # 清理临时目录
@@ -139,9 +170,12 @@ if [ ! -f python.tar.gz ]; then
     tar -czf python.tar.gz python
 fi
 
+# 5.6+ 已移除 better-sqlite3（改用 Electron 内置 SQLite），无需重建/补丁/重打包
+SQLITE_DIR="$WORKBUDDY_LINUX/resources/app.asar.unpacked/node_modules/better-sqlite3"
+if [ -d "$SQLITE_DIR" ]; then
 # 重建原生模块
 echo "[8/12] 重建原生模块（better-sqlite3）..."
-cd "$WORKBUDDY_LINUX/resources/app.asar.unpacked/node_modules/better-sqlite3"
+cd "$SQLITE_DIR"
 if [ ! -f build/Release/better_sqlite3.node ] || ! file build/Release/better_sqlite3.node | grep -q "ELF"; then
     npm install --build-from-source --silent 2>/dev/null || true
     npx --yes @electron/rebuild --version "$ELECTRON_VERSION" --module-dir . --silent 2>/dev/null || true
@@ -191,28 +225,31 @@ if [ -d app-extracted ]; then
     npx --yes asar pack app-extracted app.asar --unpack "*.node"
     echo "  app.asar 已重新打包（.node 文件排除到 app.asar.unpacked）"
 fi
+else
+    echo "[8-11/12] 未发现 better-sqlite3，跳过原生模块重建/补丁/重打包"
+fi
 
 # 创建启动脚本
 echo "[12/12] 打包 deb 安装包..."
 cd "$WORKBUDDY_LINUX"
-cat > run-workbuddy.sh << 'EOF'
+cat > run-workbuddy.sh <<EOF
 #!/bin/bash
-APP_DIR="$(cd "$(dirname "$0")" && pwd)"
-ELECTRON="$APP_DIR/electron"
-export WORKBUDDY_DATA_DIR="$HOME/.config/WorkBuddy"
-mkdir -p "$WORKBUDDY_DATA_DIR"
-exec "$ELECTRON" \
-  --app="$APP_DIR/resources/app.asar" \
-  --user-data-dir="$WORKBUDDY_DATA_DIR" \
+APP_DIR="\$(cd "\$(dirname "\$0")" && pwd)"
+ELECTRON="\$APP_DIR/electron"
+export WORKBUDDY_DATA_DIR="\$HOME/.config/${DATA_DIR_NAME}"
+mkdir -p "\$WORKBUDDY_DATA_DIR"
+exec "\$ELECTRON" \
+  --app="\$APP_DIR/resources/app.asar" \
+  --user-data-dir="\$WORKBUDDY_DATA_DIR" \
   --no-sandbox \
   --disable-gpu \
-  "$@"
+  "\$@"
 EOF
 chmod +x run-workbuddy.sh electron
 
 # 构建 deb 包
 DEB_DIR="$WORKBUDDY_LINUX/deb-build"
-DEB_ROOT="$DEB_DIR/workbuddy-ai_${APP_VERSION}"
+DEB_ROOT="$DEB_DIR/${PKG_NAME}_${APP_VERSION}"
 rm -rf "$DEB_ROOT"
 mkdir -p "$DEB_ROOT/opt/workbuddy"
 mkdir -p "$DEB_ROOT/usr/bin"
@@ -226,23 +263,23 @@ cp -a "$WORKBUDDY_LINUX/resources" "$DEB_ROOT/opt/workbuddy/"
 cp -a "$WORKBUDDY_LINUX/run-workbuddy.sh" "$DEB_ROOT/opt/workbuddy/"
 
 # 修复 deb 包内的路径
-cat > "$DEB_ROOT/opt/workbuddy/run-workbuddy.sh" << 'EOF'
+cat > "$DEB_ROOT/opt/workbuddy/run-workbuddy.sh" <<EOF
 #!/bin/bash
 APP_DIR="/opt/workbuddy"
-ELECTRON="$APP_DIR/electron"
-export WORKBUDDY_DATA_DIR="$HOME/.config/WorkBuddy"
-mkdir -p "$WORKBUDDY_DATA_DIR"
-exec "$ELECTRON" \
-  --app="$APP_DIR/resources/app.asar" \
-  --user-data-dir="$WORKBUDDY_DATA_DIR" \
+ELECTRON="\$APP_DIR/electron"
+export WORKBUDDY_DATA_DIR="\$HOME/.config/${DATA_DIR_NAME}"
+mkdir -p "\$WORKBUDDY_DATA_DIR"
+exec "\$ELECTRON" \
+  --app="\$APP_DIR/resources/app.asar" \
+  --user-data-dir="\$WORKBUDDY_DATA_DIR" \
   --no-sandbox \
   --disable-gpu \
-  "$@"
+  "\$@"
 EOF
 chmod 755 "$DEB_ROOT/opt/workbuddy/run-workbuddy.sh"
 
 # 创建 /usr/bin 符号链接
-ln -s /opt/workbuddy/run-workbuddy.sh "$DEB_ROOT/usr/bin/workbuddy-ai"
+ln -s /opt/workbuddy/run-workbuddy.sh "$DEB_ROOT/usr/bin/$PKG_NAME"
 
 # 提取图标
 ICON_FOUND=0
@@ -250,7 +287,7 @@ for icon in \
     "$WORKBUDDY_LINUX/Assets/Square44x44Logo.targetsize-256.png" \
     "$WORKBUDDY_LINUX/resources/app-extracted/Assets/Square44x44Logo.targetsize-256.png"; do
     if [ -f "$icon" ]; then
-        cp "$icon" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/workbuddy-ai.png"
+        cp "$icon" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/${PKG_NAME}.png"
         ICON_FOUND=1
         break
     fi
@@ -260,14 +297,14 @@ if [ "$ICON_FOUND" -eq 0 ]; then
 fi
 
 # .desktop 文件
-cat > "$DEB_ROOT/usr/share/applications/workbuddy-ai.desktop" << 'EOF'
+cat > "$DEB_ROOT/usr/share/applications/${PKG_NAME}.desktop" <<EOF
 [Desktop Entry]
-Name=WorkBuddy AI
-Comment=Tencent AI Office Assistant
+Name=WorkBuddy AI ($DATA_DIR_NAME)
+Comment=Tencent AI Office Assistant (Native Linux port)
 Exec=/opt/workbuddy/run-workbuddy.sh %u
 Type=Application
 StartupNotify=true
-Icon=workbuddy-ai
+Icon=$PKG_NAME
 Categories=Office;Application;
 Terminal=false
 MimeType=x-scheme-handler/wb-cover;x-scheme-handler/wb-extension;x-scheme-handler/workbuddy-ai;
@@ -276,7 +313,7 @@ EOF
 # DEBIAN/control
 INSTALLED_SIZE=$(du -sk "$DEB_ROOT/opt" | cut -f1)
 cat > "$DEB_ROOT/DEBIAN/control" << EOF
-Package: workbuddy-ai
+Package: ${PKG_NAME}
 Version: ${APP_VERSION}
 Architecture: amd64
 Maintainer: WorkBuddy Linux Port
@@ -289,13 +326,13 @@ Description: WorkBuddy AI - Tencent AI Office Assistant (Native Linux)
 EOF
 
 # postinst: 注册 URL schemes
-cat > "$DEB_ROOT/DEBIAN/postinst" << 'EOF'
+cat > "$DEB_ROOT/DEBIAN/postinst" <<EOF
 #!/bin/bash
 set -e
 if command -v xdg-mime >/dev/null 2>&1; then
-    xdg-mime default workbuddy-ai.desktop x-scheme-handler/wb-cover 2>/dev/null || true
-    xdg-mime default workbuddy-ai.desktop x-scheme-handler/wb-extension 2>/dev/null || true
-    xdg-mime default workbuddy-ai.desktop x-scheme-handler/workbuddy-ai 2>/dev/null || true
+    xdg-mime default ${PKG_NAME}.desktop x-scheme-handler/wb-cover 2>/dev/null || true
+    xdg-mime default ${PKG_NAME}.desktop x-scheme-handler/wb-extension 2>/dev/null || true
+    xdg-mime default ${PKG_NAME}.desktop x-scheme-handler/workbuddy-ai 2>/dev/null || true
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database /usr/share/applications/ 2>/dev/null || true
@@ -311,12 +348,12 @@ EOF
 chmod 755 "$DEB_ROOT/DEBIAN/prerm"
 
 # 打包
-DEB_FILE="$DEB_DIR/workbuddy-ai_${APP_VERSION}_amd64.deb"
+DEB_FILE="$DEB_DIR/${PKG_NAME}_${APP_VERSION}_amd64.deb"
 dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_FILE" 2>/dev/null
 if [ $? -eq 0 ]; then
     DEB_SIZE=$(du -h "$DEB_FILE" | cut -f1)
     cp "$DEB_FILE" "$WORKBUDDY_LINUX/"
-    echo "  deb 包已生成: $WORKBUDDY_LINUX/workbuddy-ai_${APP_VERSION}_amd64.deb ($DEB_SIZE)"
+    echo "  deb 包已生成: $WORKBUDDY_LINUX/${PKG_NAME}_${APP_VERSION}_amd64.deb ($DEB_SIZE)"
 else
     echo "  deb 打包失败，仍可手动运行: $WORKBUDDY_LINUX/run-workbuddy.sh"
 fi
@@ -325,15 +362,17 @@ echo ""
 echo "=== 移植完成！==="
 echo ""
 echo "方式一：deb 安装（推荐）"
-echo "  sudo dpkg -i $WORKBUDDY_LINUX/workbuddy-ai_${APP_VERSION}_amd64.deb"
-echo "  workbuddy-ai  # 启动"
+echo "  sudo dpkg -i $WORKBUDDY_LINUX/${PKG_NAME}_${APP_VERSION}_amd64.deb"
+echo "  $PKG_NAME  # 启动"
 echo ""
 echo "方式二：手动运行"
 echo "  $WORKBUDDY_LINUX/run-workbuddy.sh"
 echo ""
 echo "卸载："
-echo "  sudo apt remove workbuddy-ai"
-echo ""
-echo "注意: 如果遇到原生模块问题，可能需要手动重新编译:"
-echo "  cd $WORKBUDDY_LINUX/resources/app.asar.unpacked/node_modules/better-sqlite3"
-echo "  npx @electron/rebuild --version $ELECTRON_VERSION --module-dir ."
+echo "  sudo apt remove $PKG_NAME"
+if [ -d "$WORKBUDDY_LINUX/resources/app.asar.unpacked/node_modules/better-sqlite3" ]; then
+    echo ""
+    echo "注意: 如果遇到原生模块问题，可能需要手动重新编译:"
+    echo "  cd $WORKBUDDY_LINUX/resources/app.asar.unpacked/node_modules/better-sqlite3"
+    echo "  npx @electron/rebuild --version $ELECTRON_VERSION --module-dir ."
+fi
